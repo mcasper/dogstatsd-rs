@@ -96,7 +96,7 @@ use std::os::unix::net::UnixDatagram;
 use std::sync::mpsc::Sender;
 use std::sync::{mpsc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, SystemTime};
 
 pub use self::error::DogstatsdError;
 use self::metrics::*;
@@ -647,11 +647,11 @@ impl Client {
         S: Into<Cow<'a, str>>,
         T: AsRef<str>,
     {
-        let start_time = Instant::now();
+        let start_time = SystemTime::now();
         let output = block();
-        let elapsed = start_time.elapsed();
+        let end_time = SystemTime::now();
         let stat = stat.into();
-        let metric = TimeMetric::new(stat.as_ref(), elapsed);
+        let metric = TimeMetric::from_system_times(stat.as_ref(), start_time, end_time);
         match self.send(&metric, tags) {
             Ok(()) => Ok(output),
             Err(error) => Err((output, error)),
@@ -688,11 +688,14 @@ impl Client {
         S: Into<Cow<'a, str>>,
         T: AsRef<str>,
     {
-        let start_time = Instant::now();
+        let start_time = SystemTime::now();
         let output = block().await;
-        let elapsed = start_time.elapsed();
+        let end_time = SystemTime::now();
         let stat = stat.into();
-        match self.send(&TimeMetric::new(stat.as_ref(), elapsed), tags) {
+        match self.send(
+            &TimeMetric::from_system_times(stat.as_ref(), start_time, end_time),
+            tags,
+        ) {
             Ok(()) => Ok(output),
             Err(error) => Err((output, error)),
         }
