@@ -626,7 +626,7 @@ mod tests {
     }
 
     #[test]
-    fn time_metric_counts_wall_clock_time_across_simulated_suspend() {
+    fn time_metric_reports_elapsed_milliseconds() {
         let start = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
         let end = start + Duration::from_secs(3601);
         let metric = TimeMetric::from_system_times("time", start, end);
