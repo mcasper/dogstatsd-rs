@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use std::time::Duration;
 
 pub fn format_for_send<M, I, S>(
     in_metric: &M,
@@ -99,31 +99,25 @@ impl<'a> Metric for CountMetric<'a> {
 }
 
 pub struct TimeMetric<'a> {
-    start_time: &'a DateTime<Utc>,
-    end_time: &'a DateTime<Utc>,
+    elapsed: Duration,
     stat: &'a str,
 }
 
 impl<'a> Metric for TimeMetric<'a> {
     // my_stat:500|ms
     fn metric_type_format(&self) -> String {
-        let dur = self.end_time.signed_duration_since(*self.start_time);
         let mut buf = String::with_capacity(3 + self.stat.len() + 11);
         buf.push_str(self.stat);
         buf.push(':');
-        buf.push_str(&dur.num_milliseconds().to_string());
+        buf.push_str(&self.elapsed.as_millis().to_string());
         buf.push_str("|ms");
         buf
     }
 }
 
 impl<'a> TimeMetric<'a> {
-    pub fn new(stat: &'a str, start_time: &'a DateTime<Utc>, end_time: &'a DateTime<Utc>) -> Self {
-        TimeMetric {
-            start_time,
-            end_time,
-            stat,
-        }
+    pub fn new(stat: &'a str, elapsed: Duration) -> Self {
+        TimeMetric { elapsed, stat }
     }
 }
 
@@ -489,7 +483,6 @@ impl<'a> Event<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::{TimeZone, Utc};
 
     #[test]
     fn test_format_for_send_no_tags() {
@@ -615,13 +608,10 @@ mod tests {
 
     #[test]
     fn test_time_metric() {
-        let start_time = Utc.with_ymd_and_hms(2016, 4, 24, 0, 0, 0).unwrap();
-        let end_time = Utc
-            .timestamp_millis_opt(start_time.timestamp_millis() + 900)
-            .unwrap();
-        let metric = TimeMetric::new("time", &start_time, &end_time);
-
-        assert_eq!("time:900|ms", metric.metric_type_format())
+        let metric = TimeMetric::new("time", Duration::from_micros(900_999));
+        assert_eq!("time:900|ms", metric.metric_type_format());
+        let metric = TimeMetric::new("time", Duration::from_micros(999));
+        assert_eq!("time:0|ms", metric.metric_type_format());
     }
 
     #[test]

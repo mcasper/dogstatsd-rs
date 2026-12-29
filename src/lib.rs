@@ -88,9 +88,6 @@
     missing_copy_implementations,
     missing_docs
 )]
-extern crate chrono;
-
-use chrono::Utc;
 use std::borrow::Cow;
 use std::future::Future;
 use std::net::UdpSocket;
@@ -99,7 +96,7 @@ use std::os::unix::net::UnixDatagram;
 use std::sync::mpsc::Sender;
 use std::sync::{mpsc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub use self::error::DogstatsdError;
 use self::metrics::*;
@@ -650,11 +647,11 @@ impl Client {
         S: Into<Cow<'a, str>>,
         T: AsRef<str>,
     {
-        let start_time = Utc::now();
+        let start_time = Instant::now();
         let output = block();
-        let end_time = Utc::now();
+        let elapsed = start_time.elapsed();
         let stat = stat.into();
-        let metric = TimeMetric::new(stat.as_ref(), &start_time, &end_time);
+        let metric = TimeMetric::new(stat.as_ref(), elapsed);
         match self.send(&metric, tags) {
             Ok(()) => Ok(output),
             Err(error) => Err((output, error)),
@@ -691,14 +688,11 @@ impl Client {
         S: Into<Cow<'a, str>>,
         T: AsRef<str>,
     {
-        let start_time = Utc::now();
+        let start_time = Instant::now();
         let output = block().await;
-        let end_time = Utc::now();
+        let elapsed = start_time.elapsed();
         let stat = stat.into();
-        match self.send(
-            &TimeMetric::new(stat.as_ref(), &start_time, &end_time),
-            tags,
-        ) {
+        match self.send(&TimeMetric::new(stat.as_ref(), elapsed), tags) {
             Ok(()) => Ok(output),
             Err(error) => Err((output, error)),
         }
