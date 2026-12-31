@@ -3,22 +3,29 @@ name: CI
 on:
   push:
   pull_request:
+  schedule:
+    # Weekly, to catch new advisories and toolchain changes
+    - cron: "0 12 * * 1"
 
 permissions:
   contents: read
 
 jobs:
   test:
-    name: Rust ${{ matrix.toolchain }}
-    runs-on: ubuntu-latest
+    name: Rust ${{ matrix.toolchain }} (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
     continue-on-error: ${{ matrix.toolchain == 'nightly' }}
     strategy:
       fail-fast: false
       matrix:
-        toolchain:
-          - stable
-          - beta
-          - nightly
+        os: [ubuntu-latest]
+        # Keep the versioned entry in sync with `rust-version` in Cargo.toml
+        toolchain: ["1.85", stable, beta, nightly]
+        include:
+          - os: windows-latest
+            toolchain: stable
+          - os: macos-latest
+            toolchain: stable
 
     steps:
       - name: Checkout repository
@@ -28,6 +35,30 @@ jobs:
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ matrix.toolchain }}
+
+      - name: Run tests
+        run: cargo test
+
+      - name: Check that benchmarks compile
+        if: matrix.toolchain == 'nightly'
+        run: cargo bench --no-run --features=unstable
+
+  lint:
+    name: Lint (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # Windows compiles different code, as it has no Unix domain sockets
+        os: [ubuntu-latest, windows-latest]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
           components: rustfmt, clippy
 
       - name: Check formatting
@@ -36,16 +67,28 @@ jobs:
       - name: Run Clippy
         run: cargo clippy --all-targets -- -D warnings
 
-      - name: Run tests
-        run: cargo test
-
       - name: Build documentation
         run: cargo doc --no-deps
+        env:
+          RUSTDOCFLAGS: -D warnings
+
+  advisories:
+    name: Security advisories
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Check dependencies
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check advisories
 
   deploy-docs:
     name: Deploy documentation
     runs-on: ubuntu-latest
-    needs: test
+    needs: [test, lint]
     if: github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     permissions:
       contents: read
