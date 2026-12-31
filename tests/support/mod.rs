@@ -3,13 +3,13 @@ use tokio::net::UdpSocket;
 use tokio::sync::mpsc::{Receiver, Sender};
 use tokio::sync::{mpsc, oneshot};
 
-pub struct TestServer {
+pub(crate) struct TestServer {
     messages: Vec<String>,
     on_next_message: Option<Sender<()>>,
 }
 
 impl TestServer {
-    pub async fn new(address: String) -> Arc<Mutex<Self>> {
+    pub(crate) async fn new(address: String) -> Arc<Mutex<Self>> {
         let server = TestServer {
             messages: vec![],
             on_next_message: None,
@@ -22,7 +22,7 @@ impl TestServer {
         tokio::spawn(async move {
             let socket = UdpSocket::bind(address.clone())
                 .await
-                .unwrap_or_else(|_| panic!("unable to bind to {:?}", address));
+                .unwrap_or_else(|_| panic!("unable to bind to {address:?}"));
 
             // Signify that we're listening
             tx.send(()).unwrap();
@@ -58,19 +58,19 @@ impl TestServer {
 }
 
 impl TestServer {
-    pub fn message_received(&mut self, message: String) {
+    pub(crate) fn message_received(&mut self, message: String) {
         self.messages.push(message);
     }
 
-    pub fn last_metric(&self) -> Option<&String> {
+    pub(crate) fn last_metric(&self) -> Option<&String> {
         self.messages.last()
     }
 
-    pub fn messages(&self) -> &[String] {
+    pub(crate) fn messages(&self) -> &[String] {
         &self.messages
     }
 
-    pub fn next_message_received(&mut self) -> Receiver<()> {
+    pub(crate) fn next_message_received(&mut self) -> Receiver<()> {
         let (tx, rx) = mpsc::channel::<()>(1);
         self.on_next_message = Some(tx);
         rx

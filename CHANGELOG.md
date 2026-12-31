@@ -8,6 +8,22 @@ Versioning](http://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- A documented minimum supported Rust version: 1.85.
+
+### Changed
+
+- Move to the 2024 edition.
+- Report background batching failures through the `log` crate instead of printing to stdout - https://github.com/mcasper/dogstatsd-rs/issues/73
+- Return an error when sending through a batching client whose background thread has stopped, instead of printing and returning `Ok`.
+- Send batched metrics without locking a mutex.
+
+### Fixed
+
+- Overflow when decrementing a counter by `i64::MIN`.
+- Benchmarks compile again, and the README examples are now tested.
+
 ## [0.12.5] - 2026-12-31
 
 ### Changed

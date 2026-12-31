@@ -1,6 +1,7 @@
-use std::time::SystemTime;
+use std::fmt::Write;
+use std::time::{Duration, SystemTime};
 
-pub fn format_for_send<M, I, S>(
+pub(crate) fn format_for_send<M, I, S>(
     in_metric: &M,
     in_namespace: &str,
     tags: I,
@@ -46,7 +47,7 @@ where
 
     if !default_tags.is_empty() {
         if has_tags {
-            buf.extend_from_slice(b",")
+            buf.extend_from_slice(b",");
         }
 
         buf.extend_from_slice(default_tags);
@@ -55,7 +56,7 @@ where
     buf
 }
 
-pub trait Metric {
+pub(crate) trait Metric {
     fn metric_type_format(&self) -> String;
 
     fn uses_namespace(&self) -> bool {
@@ -63,13 +64,13 @@ pub trait Metric {
     }
 }
 
-pub enum CountMetric<'a> {
+pub(crate) enum CountMetric<'a> {
     Incr(&'a str, i64),
     Decr(&'a str, i64),
     Arbitrary(&'a str, i64),
 }
 
-impl<'a> Metric for CountMetric<'a> {
+impl Metric for CountMetric<'_> {
     // my_count:1|c
     // my_count:-1|c
     fn metric_type_format(&self) -> String {
@@ -77,13 +78,14 @@ impl<'a> Metric for CountMetric<'a> {
             CountMetric::Incr(stat, amount) => {
                 let mut buf = String::with_capacity(3 + stat.len() + amount.to_string().len() + 3);
                 buf.push_str(stat);
-                buf.push_str(&format!(":{}|c", amount));
+                let _ = write!(buf, ":{amount}|c");
                 buf
             }
             CountMetric::Decr(stat, amount) => {
                 let mut buf = String::with_capacity(3 + stat.len() + amount.to_string().len() + 4);
                 buf.push_str(stat);
-                buf.push_str(&format!(":{}|c", -amount));
+                // Widened so that negating `i64::MIN` can't overflow
+                let _ = write!(buf, ":{}|c", -i128::from(amount));
                 buf
             }
             CountMetric::Arbitrary(stat, amount) => {
@@ -98,12 +100,12 @@ impl<'a> Metric for CountMetric<'a> {
     }
 }
 
-pub struct TimeMetric<'a> {
+pub(crate) struct TimeMetric<'a> {
     elapsed_millis: i128,
     stat: &'a str,
 }
 
-impl<'a> Metric for TimeMetric<'a> {
+impl Metric for TimeMetric<'_> {
     // my_stat:500|ms
     fn metric_type_format(&self) -> String {
         let mut buf = String::with_capacity(3 + self.stat.len() + 11);
@@ -115,11 +117,19 @@ impl<'a> Metric for TimeMetric<'a> {
     }
 }
 
+fn signed_millis(duration: Duration) -> i128 {
+    i128::try_from(duration.as_millis()).unwrap_or(i128::MAX)
+}
+
 impl<'a> TimeMetric<'a> {
-    pub fn from_system_times(stat: &'a str, start: SystemTime, end: SystemTime) -> Self {
-        let elapsed_millis = match end.duration_since(start) {
-            Ok(duration) => duration.as_millis() as i128,
-            Err(error) => -(error.duration().as_millis() as i128),
+    pub(crate) fn from_system_times(
+        stat: &'a str,
+        start_time: SystemTime,
+        end_time: SystemTime,
+    ) -> Self {
+        let elapsed_millis = match end_time.duration_since(start_time) {
+            Ok(duration) => signed_millis(duration),
+            Err(error) => -signed_millis(error.duration()),
         };
         TimeMetric {
             elapsed_millis,
@@ -128,12 +138,12 @@ impl<'a> TimeMetric<'a> {
     }
 }
 
-pub struct TimingMetric<'a> {
+pub(crate) struct TimingMetric<'a> {
     ms: i64,
     stat: &'a str,
 }
 
-impl<'a> Metric for TimingMetric<'a> {
+impl Metric for TimingMetric<'_> {
     // my_stat:500|ms
     fn metric_type_format(&self) -> String {
         let ms = self.ms.to_string();
@@ -147,17 +157,17 @@ impl<'a> Metric for TimingMetric<'a> {
 }
 
 impl<'a> TimingMetric<'a> {
-    pub fn new(stat: &'a str, ms: i64) -> Self {
+    pub(crate) fn new(stat: &'a str, ms: i64) -> Self {
         TimingMetric { ms, stat }
     }
 }
 
-pub struct GaugeMetric<'a> {
+pub(crate) struct GaugeMetric<'a> {
     stat: &'a str,
     val: &'a str,
 }
 
-impl<'a> Metric for GaugeMetric<'a> {
+impl Metric for GaugeMetric<'_> {
     // my_gauge:1000|g
     fn metric_type_format(&self) -> String {
         let mut buf = String::with_capacity(3 + self.stat.len() + self.val.len());
@@ -170,17 +180,17 @@ impl<'a> Metric for GaugeMetric<'a> {
 }
 
 impl<'a> GaugeMetric<'a> {
-    pub fn new(stat: &'a str, val: &'a str) -> Self {
+    pub(crate) fn new(stat: &'a str, val: &'a str) -> Self {
         GaugeMetric { stat, val }
     }
 }
 
-pub struct HistogramMetric<'a> {
+pub(crate) struct HistogramMetric<'a> {
     stat: &'a str,
     val: &'a str,
 }
 
-impl<'a> Metric for HistogramMetric<'a> {
+impl Metric for HistogramMetric<'_> {
     // my_histogram:1000|h
     fn metric_type_format(&self) -> String {
         let mut buf = String::with_capacity(3 + self.stat.len() + self.val.len());
@@ -193,17 +203,17 @@ impl<'a> Metric for HistogramMetric<'a> {
 }
 
 impl<'a> HistogramMetric<'a> {
-    pub fn new(stat: &'a str, val: &'a str) -> Self {
+    pub(crate) fn new(stat: &'a str, val: &'a str) -> Self {
         HistogramMetric { stat, val }
     }
 }
 
-pub struct DistributionMetric<'a> {
+pub(crate) struct DistributionMetric<'a> {
     stat: &'a str,
     val: &'a str,
 }
 
-impl<'a> Metric for DistributionMetric<'a> {
+impl Metric for DistributionMetric<'_> {
     // my_distribution:1000|d
     fn metric_type_format(&self) -> String {
         let mut buf = String::with_capacity(3 + self.stat.len() + self.val.len());
@@ -216,17 +226,17 @@ impl<'a> Metric for DistributionMetric<'a> {
 }
 
 impl<'a> DistributionMetric<'a> {
-    pub fn new(stat: &'a str, val: &'a str) -> Self {
+    pub(crate) fn new(stat: &'a str, val: &'a str) -> Self {
         DistributionMetric { stat, val }
     }
 }
 
-pub struct SetMetric<'a> {
+pub(crate) struct SetMetric<'a> {
     stat: &'a str,
     val: &'a str,
 }
 
-impl<'a> Metric for SetMetric<'a> {
+impl Metric for SetMetric<'_> {
     // my_set:45|s
     fn metric_type_format(&self) -> String {
         let mut buf = String::with_capacity(3 + self.stat.len() + self.val.len());
@@ -239,7 +249,7 @@ impl<'a> Metric for SetMetric<'a> {
 }
 
 impl<'a> SetMetric<'a> {
-    pub fn new(stat: &'a str, val: &'a str) -> Self {
+    pub(crate) fn new(stat: &'a str, val: &'a str) -> Self {
         SetMetric { stat, val }
     }
 }
@@ -279,23 +289,23 @@ pub struct ServiceCheckOptions<'a> {
     pub message: Option<&'a str>,
 }
 
-impl<'a> ServiceCheckOptions<'a> {
+impl ServiceCheckOptions<'_> {
     fn len(&self) -> usize {
         let mut length = 0;
-        length += self.timestamp.map_or(0, |ts| format!("{}", ts).len() + 3);
+        length += self.timestamp.map_or(0, |ts| format!("{ts}").len() + 3);
         length += self.hostname.map_or(0, |host| host.len() + 3);
         length += self.message.map_or(0, |msg| msg.len() + 3);
         length
     }
 }
 
-pub struct ServiceCheck<'a> {
+pub(crate) struct ServiceCheck<'a> {
     stat: &'a str,
     val: ServiceStatus,
     options: ServiceCheckOptions<'a>,
 }
 
-impl<'a> Metric for ServiceCheck<'a> {
+impl Metric for ServiceCheck<'_> {
     fn uses_namespace(&self) -> bool {
         false
     }
@@ -306,11 +316,11 @@ impl<'a> Metric for ServiceCheck<'a> {
         buf.push_str("_sc|");
         buf.push_str(self.stat);
         buf.push('|');
-        buf.push_str(&format!("{}", self.val.to_int()));
+        let _ = write!(buf, "{}", self.val.to_int());
 
         if let Some(timestamp) = self.options.timestamp {
             buf.push_str("|d:");
-            buf.push_str(&format!("{}", timestamp));
+            let _ = write!(buf, "{timestamp}");
         }
 
         if let Some(hostname) = self.options.hostname {
@@ -328,7 +338,7 @@ impl<'a> Metric for ServiceCheck<'a> {
 }
 
 impl<'a> ServiceCheck<'a> {
-    pub fn new(stat: &'a str, val: ServiceStatus, options: ServiceCheckOptions<'a>) -> Self {
+    pub(crate) fn new(stat: &'a str, val: ServiceStatus, options: ServiceCheckOptions<'a>) -> Self {
         ServiceCheck { stat, val, options }
     }
 }
@@ -345,6 +355,7 @@ pub enum EventPriority {
 
 impl EventPriority {
     /// convert to string
+    #[must_use]
     pub fn as_str(&self) -> &'static str {
         match self {
             EventPriority::Low => "low",
@@ -370,6 +381,7 @@ pub enum EventAlertType {
 //
 impl EventAlertType {
     /// convert to string
+    #[must_use]
     pub fn as_str(&self) -> &'static str {
         match self {
             EventAlertType::Info => "info",
@@ -381,7 +393,7 @@ impl EventAlertType {
 }
 
 // https://docs.datadoghq.com/developers/dogstatsd/datagram_shell/?tab=events
-pub struct Event<'a> {
+pub(crate) struct Event<'a> {
     title: &'a str,
     text: &'a str,
     timestamp: Option<u64>,
@@ -392,7 +404,7 @@ pub struct Event<'a> {
     alert_type: Option<EventAlertType>,
 }
 
-impl<'a> Metric for Event<'a> {
+impl Metric for Event<'_> {
     fn uses_namespace(&self) -> bool {
         false
     }
@@ -443,7 +455,7 @@ impl<'a> Metric for Event<'a> {
 }
 
 impl<'a> Event<'a> {
-    pub fn new(title: &'a str, text: &'a str) -> Self {
+    pub(crate) fn new(title: &'a str, text: &'a str) -> Self {
         Event {
             title,
             text,
@@ -456,32 +468,32 @@ impl<'a> Event<'a> {
         }
     }
 
-    pub fn with_timestamp(mut self, timestamp: u64) -> Self {
+    pub(crate) fn with_timestamp(mut self, timestamp: u64) -> Self {
         self.timestamp = Some(timestamp);
         self
     }
 
-    pub fn with_hostname(mut self, hostname: &'a str) -> Self {
+    pub(crate) fn with_hostname(mut self, hostname: &'a str) -> Self {
         self.hostname = Some(hostname);
         self
     }
 
-    pub fn with_aggregation_key(mut self, aggregation_key: &'a str) -> Self {
+    pub(crate) fn with_aggregation_key(mut self, aggregation_key: &'a str) -> Self {
         self.aggregation_key = Some(aggregation_key);
         self
     }
 
-    pub fn with_priority(mut self, priority: EventPriority) -> Self {
+    pub(crate) fn with_priority(mut self, priority: EventPriority) -> Self {
         self.priority = Some(priority);
         self
     }
 
-    pub fn with_source_type_name(mut self, source_type_name: &'a str) -> Self {
+    pub(crate) fn with_source_type_name(mut self, source_type_name: &'a str) -> Self {
         self.source_type_name = Some(source_type_name);
         self
     }
 
-    pub fn with_alert_type(mut self, alert_type: EventAlertType) -> Self {
+    pub(crate) fn with_alert_type(mut self, alert_type: EventAlertType) -> Self {
         self.alert_type = Some(alert_type);
         self
     }
@@ -490,7 +502,6 @@ impl<'a> Event<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
     #[test]
     fn test_format_for_send_no_tags() {
@@ -502,7 +513,7 @@ mod tests {
                 &[] as &[String],
                 &String::default().into_bytes()
             )[..]
-        )
+        );
     }
 
     #[test]
@@ -515,7 +526,7 @@ mod tests {
                 &[] as &[String],
                 &String::default().into_bytes()
             )[..]
-        )
+        );
     }
 
     #[test]
@@ -528,7 +539,7 @@ mod tests {
                 ["tag:1", "tag:2"],
                 &String::default().into_bytes()
             )[..]
-        )
+        );
     }
 
     #[test]
@@ -541,7 +552,7 @@ mod tests {
                 ["tag:1", "tag:2"],
                 &String::from("defaultag:3,seconddefault:4").into_bytes()
             )[..]
-        )
+        );
     }
 
     #[test]
@@ -554,7 +565,7 @@ mod tests {
                 ["tag:1", "tag:2"],
                 &String::from("defaultag:3,seconddefault:4").into_bytes()
             )[..]
-        )
+        );
     }
 
     #[test]
@@ -567,7 +578,7 @@ mod tests {
                 ["tag:1", "tag:2"],
                 &String::default().into_bytes()
             )[..]
-        )
+        );
     }
 
     #[test]
@@ -580,28 +591,35 @@ mod tests {
                 &[] as &[String],
                 &String::from("defaultag:3,seconddefault:4").into_bytes()
             )[..]
-        )
+        );
     }
 
     #[test]
     fn test_count_incr_metric() {
         let metric = CountMetric::Incr("incr", 1);
 
-        assert_eq!("incr:1|c", metric.metric_type_format())
+        assert_eq!("incr:1|c", metric.metric_type_format());
     }
 
     #[test]
     fn test_count_decr_metric() {
         let metric = CountMetric::Decr("decr", 1);
 
-        assert_eq!("decr:-1|c", metric.metric_type_format())
+        assert_eq!("decr:-1|c", metric.metric_type_format());
     }
 
     #[test]
     fn test_count_decr_by_value_metric() {
         let metric = CountMetric::Decr("decr", 35);
 
-        assert_eq!("decr:-35|c", metric.metric_type_format())
+        assert_eq!("decr:-35|c", metric.metric_type_format());
+    }
+
+    #[test]
+    fn test_count_decr_by_minimum_value_does_not_overflow() {
+        let metric = CountMetric::Decr("decr", i64::MIN);
+
+        assert_eq!("decr:9223372036854775808|c", metric.metric_type_format());
     }
 
     #[test]
@@ -647,35 +665,35 @@ mod tests {
     fn test_timing_metric() {
         let metric = TimingMetric::new("timing", 720);
 
-        assert_eq!("timing:720|ms", metric.metric_type_format())
+        assert_eq!("timing:720|ms", metric.metric_type_format());
     }
 
     #[test]
     fn test_gauge_metric() {
         let metric = GaugeMetric::new("gauge", "12345");
 
-        assert_eq!("gauge:12345|g", metric.metric_type_format())
+        assert_eq!("gauge:12345|g", metric.metric_type_format());
     }
 
     #[test]
     fn test_histogram_metric() {
         let metric = HistogramMetric::new("histogram", "67890");
 
-        assert_eq!("histogram:67890|h", metric.metric_type_format())
+        assert_eq!("histogram:67890|h", metric.metric_type_format());
     }
 
     #[test]
     fn test_distribution_metric() {
         let metric = DistributionMetric::new("distribution", "67890");
 
-        assert_eq!("distribution:67890|d", metric.metric_type_format())
+        assert_eq!("distribution:67890|d", metric.metric_type_format());
     }
 
     #[test]
     fn test_set_metric() {
         let metric = SetMetric::new("set", "13579");
 
-        assert_eq!("set:13579|s", metric.metric_type_format())
+        assert_eq!("set:13579|s", metric.metric_type_format());
     }
 
     #[test]
@@ -686,13 +704,13 @@ mod tests {
             ServiceCheckOptions::default(),
         );
 
-        assert_eq!("_sc|redis.can_connect|1", metric.metric_type_format())
+        assert_eq!("_sc|redis.can_connect|1", metric.metric_type_format());
     }
 
     #[test]
     fn test_service_check_with_timestamp() {
         let options = ServiceCheckOptions {
-            timestamp: Some(1234567890),
+            timestamp: Some(1_234_567_890),
             ..Default::default()
         };
         let metric = ServiceCheck::new("redis.can_connect", ServiceStatus::Warning, options);
@@ -700,7 +718,7 @@ mod tests {
         assert_eq!(
             "_sc|redis.can_connect|1|d:1234567890",
             metric.metric_type_format()
-        )
+        );
     }
 
     #[test]
@@ -714,7 +732,7 @@ mod tests {
         assert_eq!(
             "_sc|redis.can_connect|1|h:my_server.localhost",
             metric.metric_type_format()
-        )
+        );
     }
 
     #[test]
@@ -728,13 +746,13 @@ mod tests {
         assert_eq!(
             "_sc|redis.can_connect|1|m:Service is possibly down",
             metric.metric_type_format()
-        )
+        );
     }
 
     #[test]
     fn test_service_check_with_all() {
         let options = ServiceCheckOptions {
-            timestamp: Some(1234567890),
+            timestamp: Some(1_234_567_890),
             hostname: Some("my_server.localhost"),
             message: Some("Service is possibly down"),
         };
@@ -743,7 +761,7 @@ mod tests {
         assert_eq!(
             "_sc|redis.can_connect|1|d:1234567890|h:my_server.localhost|m:Service is possibly down",
             metric.metric_type_format()
-        )
+        );
     }
 
     #[test]
@@ -753,13 +771,13 @@ mod tests {
         assert_eq!(
             "_e{11,31}:Event Title|Event Body - Something Happened",
             metric.metric_type_format()
-        )
+        );
     }
 
     #[test]
     fn test_event_with_options() {
         let metric = Event::new("Event Title", "Event Body - Something Happened")
-            .with_timestamp(1638480000)
+            .with_timestamp(1_638_480_000)
             .with_hostname("localhost")
             .with_aggregation_key("service_down")
             .with_priority(EventPriority::Normal)
@@ -769,7 +787,7 @@ mod tests {
         assert_eq!(
             "_e{11,31}:Event Title|Event Body - Something Happened|d:1638480000|h:localhost|k:service_down|p:normal|s:monitoring|t:error",
             metric.metric_type_format()
-        )
+        );
     }
 }
 

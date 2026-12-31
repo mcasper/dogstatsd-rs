@@ -1,105 +1,21 @@
-//! A Rust client for interacting with Dogstatsd
-//!
-//! Dogstatsd is a custom `StatsD` implementation by `DataDog` for sending metrics and events to their
-//! system. Through this client you can report any type of metric you want, tag it, and enjoy your
-//! custom metrics.
-//!
-//! ## Usage
-//!
-//! Build an options struct and create a client:
-//!
-//! ```
-//! use dogstatsd::{Client, Options, OptionsBuilder};
-//! use std::time::Duration;
-//!
-//! // Binds to a udp socket on an available ephemeral port on 127.0.0.1 for
-//! // transmitting, and sends to  127.0.0.1:8125, the default dogstatsd
-//! // address.
-//! let default_options = Options::default();
-//! let default_client = Client::new(default_options).unwrap();
-//!
-//! // Binds to 127.0.0.1:9000 for transmitting and sends to 10.1.2.3:8125, with a
-//! // namespace of "analytics".
-//! let custom_options = Options::new("127.0.0.1:9000", "10.1.2.3:8125", "analytics", vec!(String::new()), None, None);
-//! let custom_client = Client::new(custom_options).unwrap();
-//!
-//! // You can also use the OptionsBuilder API to avoid needing to specify every option.
-//! let built_options = OptionsBuilder::new().from_addr(String::from("127.0.0.1:9001")).build();
-//! let built_client = Client::new(built_options).unwrap();
-//! ```
-//!
-//! Start sending metrics:
-//!
-//! ```
-//! use dogstatsd::{Client, Options, ServiceCheckOptions, ServiceStatus};
-//!
-//! let client = Client::new(Options::default()).unwrap();
-//! let tags = &["env:production"];
-//!
-//! // Increment a counter
-//! client.incr("my_counter", tags).unwrap();
-//!
-//! // Decrement a counter
-//! client.decr("my_counter", tags).unwrap();
-//!
-//! // Time a block of code (reports in ms)
-//! client.time("my_time", tags, || {
-//!     // Some time consuming code
-//! }).unwrap();
-//!
-//! // Report your own timing in ms
-//! client.timing("my_timing", 500, tags).unwrap();
-//!
-//! // Report an arbitrary value (a gauge)
-//! client.gauge("my_gauge", "12345", tags).unwrap();
-//!
-//! // Report a sample of a histogram
-//! client.histogram("my_histogram", "67890", tags).unwrap();
-//!
-//! // Report a sample of a distribution
-//! client.distribution("distribution", "67890", tags).unwrap();
-//!
-//! // Report a member of a set
-//! client.set("my_set", "13579", tags).unwrap();
-//!
-//! // Report a service check
-//! let service_check_options = ServiceCheckOptions {
-//!   hostname: Some("my-host.localhost"),
-//!   ..Default::default()
-//! };
-//! client.service_check("redis.can_connect", ServiceStatus::OK, tags, Some(service_check_options)).unwrap();
-//!
-//! // Send a custom event
-//! client.event("My Custom Event Title", "My Custom Event Body", tags).unwrap();
-//!
-//! use dogstatsd::{EventOptions, EventPriority, EventAlertType};
-//! let event_options = EventOptions::new()
-//!     .with_timestamp(1638480000)
-//!     .with_hostname("localhost")
-//!     .with_priority(EventPriority::Normal)
-//!     .with_alert_type(EventAlertType::Error);
-//! client.event_with_options("My Custom Event Title", "My Custom Event Body", tags, Some(event_options)).unwrap();
-//! ```
-
+#![doc = include_str!("../README.md")]
 #![cfg_attr(feature = "unstable", feature(test))]
-#![deny(
-    warnings,
-    missing_debug_implementations,
-    missing_copy_implementations,
-    missing_docs
-)]
+
 use std::borrow::Cow;
 use std::future::Future;
+use std::io;
 use std::net::UdpSocket;
 #[cfg(unix)]
 use std::os::unix::net::UnixDatagram;
-use std::sync::mpsc::Sender;
-use std::sync::{mpsc, Mutex};
+use std::sync::mpsc::{self, Sender};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
 pub use self::error::DogstatsdError;
-use self::metrics::*;
+use self::metrics::{
+    CountMetric, DistributionMetric, Event, GaugeMetric, HistogramMetric, Metric, ServiceCheck,
+    SetMetric, TimeMetric, TimingMetric, format_for_send,
+};
 pub use self::metrics::{EventAlertType, EventPriority, ServiceCheckOptions, ServiceStatus};
 
 mod error;
@@ -111,7 +27,7 @@ pub type DogstatsdResult = Result<(), DogstatsdError>;
 const DEFAULT_FROM_ADDR: &str = "0.0.0.0:0";
 const DEFAULT_TO_ADDR: &str = "127.0.0.1:8125";
 
-/// The struct that represents the options available for the Dogstatsd client.
+/// The struct that represents the options available for batching metrics.
 #[derive(Debug, PartialEq, Clone, Copy)]
 pub struct BatchingOptions {
     /// The maximum buffer size in bytes of a batch of events.
@@ -120,7 +36,7 @@ pub struct BatchingOptions {
     pub max_time: Duration,
     /// The maximum retry attempts if we fail to flush our buffer
     pub max_retry_attempts: usize,
-    /// Upon retry, there is an exponential backoff, this value sets the starting value
+    /// Upon retry, there is an exponential backoff, this value sets the starting value in milliseconds
     pub initial_retry_delay: u64,
 }
 
@@ -185,6 +101,7 @@ impl Options {
     ///
     ///   let options = Options::new("127.0.0.1:9000", "127.0.0.1:9001", "", vec!(String::new()), None, None);
     /// ```
+    #[must_use]
     pub fn new(
         from_addr: &str,
         to_addr: &str,
@@ -208,17 +125,17 @@ impl Options {
 
         if !merged_tags.iter().any(|tag| tag.starts_with("env:")) {
             if let Ok(env) = std::env::var("DD_ENV") {
-                merged_tags.push(format!("env:{}", env));
+                merged_tags.push(format!("env:{env}"));
             }
         }
         if !merged_tags.iter().any(|tag| tag.starts_with("service:")) {
             if let Ok(service) = std::env::var("DD_SERVICE") {
-                merged_tags.push(format!("service:{}", service));
+                merged_tags.push(format!("service:{service}"));
             }
         }
         if !merged_tags.iter().any(|tag| tag.starts_with("version:")) {
             if let Ok(version) = std::env::var("DD_VERSION") {
-                merged_tags.push(format!("version:{}", version));
+                merged_tags.push(format!("version:{version}"));
             }
         }
 
@@ -253,6 +170,7 @@ impl OptionsBuilder {
     ///
     ///   let options_builder = OptionsBuilder::new();
     /// ```
+    #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
@@ -320,7 +238,7 @@ impl OptionsBuilder {
     /// ```
     ///   use dogstatsd::OptionsBuilder;
     ///
-    ///   let options_builder = OptionsBuilder::new().default_tag(String::from("tag1:tav1val")).default_tag(String::from("tag2:tav2val"));
+    ///   let options_builder = OptionsBuilder::new().socket_path(Some(String::from("/var/run/datadog/dsd.socket")));
     /// ```
     pub fn socket_path(&mut self, socket_path: Option<String>) -> &mut OptionsBuilder {
         self.socket_path = socket_path;
@@ -364,6 +282,7 @@ impl OptionsBuilder {
     ///       options
     ///   )
     /// ```
+    #[must_use]
     pub fn build(&self) -> Options {
         Options::new(
             self.from_addr
@@ -373,7 +292,7 @@ impl OptionsBuilder {
                 .as_ref()
                 .unwrap_or(&String::from(DEFAULT_TO_ADDR)),
             self.namespace.as_ref().unwrap_or(&String::default()),
-            self.default_tags.to_vec(),
+            self.default_tags.clone(),
             self.socket_path.clone(),
             self.batching_options,
         )
@@ -385,9 +304,9 @@ enum SocketType {
     Udp(UdpSocket),
     #[cfg(unix)]
     Uds(UnixDatagram),
-    BatchableUdp(Mutex<Sender<batch_processor::Message>>),
+    BatchableUdp(Sender<batch_processor::Message>),
     #[cfg(unix)]
-    BatchableUds(Mutex<Sender<batch_processor::Message>>),
+    BatchableUds(Sender<batch_processor::Message>),
 }
 
 /// The client struct that handles sending metrics to the Dogstatsd server.
@@ -414,17 +333,11 @@ impl Drop for Client {
     fn drop(&mut self) {
         match &self.socket {
             SocketType::BatchableUdp(tx_channel) => {
-                let _ = tx_channel
-                    .lock()
-                    .unwrap()
-                    .send(batch_processor::Message::Shutdown);
+                let _ = tx_channel.send(batch_processor::Message::Shutdown);
             }
             #[cfg(unix)]
             SocketType::BatchableUds(tx_channel) => {
-                let _ = tx_channel
-                    .lock()
-                    .unwrap()
-                    .send(batch_processor::Message::Shutdown);
+                let _ = tx_channel.send(batch_processor::Message::Shutdown);
             }
             _ => {}
         }
@@ -442,74 +355,7 @@ impl Client {
     ///   let client = Client::new(Options::default()).unwrap();
     /// ```
     pub fn new(options: Options) -> Result<Self, DogstatsdError> {
-        let fn_create_tx_channel = |socket: SocketType,
-                                    batching_options: BatchingOptions,
-                                    to_addr: String,
-                                    socket_path: Option<String>|
-         -> Mutex<Sender<batch_processor::Message>> {
-            let (tx, rx) = mpsc::channel();
-            thread::spawn(move || {
-                batch_processor::process_events(batching_options, to_addr, socket, socket_path, rx);
-            });
-            Mutex::from(tx)
-        };
-
-        let socket = if options.socket_path.is_some() {
-            #[cfg(unix)]
-            {
-                let socket_path = options.socket_path.clone().expect("checked is_some above");
-
-                // The follow scenarios can occur:
-                // - socket does not exist yet: We will call .bind(...) to create one
-                // - socket exists, but no listener: We will retry attempting to connect
-                //   however, if no listener subscribes to the socket within retries, we will
-                //   fail to initialize
-                // - socket exists, with a listener: Calling .connect(...) will work successfully
-                let mut uds_socket = UnixDatagram::unbound()?;
-                match uds_socket.connect(socket_path.clone()) {
-                    Ok(socket) => socket,
-                    Err(e) => {
-                        println!(
-                            "Couldn't connect to uds socket.. attempting to re-create by binding directly: {e:?}"
-                        );
-                        uds_socket = UnixDatagram::bind(socket_path.clone())?;
-                    }
-                };
-                uds_socket.set_nonblocking(true)?;
-
-                let wrapped_socket = SocketType::Uds(uds_socket);
-                if let Some(batching_options) = options.batching_options {
-                    SocketType::BatchableUds(fn_create_tx_channel(
-                        wrapped_socket,
-                        batching_options,
-                        options.to_addr.clone(),
-                        Some(socket_path),
-                    ))
-                } else {
-                    wrapped_socket
-                }
-            }
-            #[cfg(not(unix))]
-            {
-                return Err(DogstatsdError::from(std::io::Error::new(
-                    std::io::ErrorKind::Unsupported,
-                    "Unix domain sockets are not supported on this platform",
-                )));
-            }
-        } else {
-            let wrapped_socket = SocketType::Udp(UdpSocket::bind(&options.from_addr)?);
-            if let Some(batching_options) = options.batching_options {
-                SocketType::BatchableUdp(fn_create_tx_channel(
-                    wrapped_socket,
-                    batching_options,
-                    options.to_addr.clone(),
-                    None,
-                ))
-            } else {
-                wrapped_socket
-            }
-        };
-
+        let socket = Self::create_socket(&options)?;
         let default_tags = Options::merge_with_system_tags(options.default_tags);
 
         Ok(Client {
@@ -521,7 +367,57 @@ impl Client {
         })
     }
 
-    /// Increment a StatsD counter
+    fn create_socket(options: &Options) -> Result<SocketType, DogstatsdError> {
+        let Some(socket_path) = &options.socket_path else {
+            let socket = SocketType::Udp(UdpSocket::bind(&options.from_addr)?);
+            return Ok(match options.batching_options {
+                Some(batching_options) => SocketType::BatchableUdp(spawn_batch_processor(
+                    socket,
+                    batching_options,
+                    options,
+                )),
+                None => socket,
+            });
+        };
+
+        #[cfg(unix)]
+        {
+            // The follow scenarios can occur:
+            // - socket does not exist yet: We will call .bind(...) to create one
+            // - socket exists, but no listener: We will retry attempting to connect
+            //   however, if no listener subscribes to the socket within retries, we will
+            //   fail to initialize
+            // - socket exists, with a listener: Calling .connect(...) will work successfully
+            let mut uds_socket = UnixDatagram::unbound()?;
+            if let Err(e) = uds_socket.connect(socket_path) {
+                log::warn!(
+                    "Couldn't connect to uds socket, attempting to re-create by binding directly: {e}"
+                );
+                uds_socket = UnixDatagram::bind(socket_path)?;
+            }
+            uds_socket.set_nonblocking(true)?;
+
+            let socket = SocketType::Uds(uds_socket);
+            Ok(match options.batching_options {
+                Some(batching_options) => SocketType::BatchableUds(spawn_batch_processor(
+                    socket,
+                    batching_options,
+                    options,
+                )),
+                None => socket,
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = socket_path;
+            Err(DogstatsdError::from(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Unix domain sockets are not supported on this platform",
+            )))
+        }
+    }
+
+    /// Increment a `StatsD` counter
     ///
     /// # Examples
     ///
@@ -541,7 +437,7 @@ impl Client {
         self.send(&CountMetric::Incr(stat.into().as_ref(), 1), tags)
     }
 
-    /// Increment a StatsD counter by the provided amount
+    /// Increment a `StatsD` counter by the provided amount
     ///
     /// # Examples
     ///
@@ -561,7 +457,7 @@ impl Client {
         self.send(&CountMetric::Incr(stat.into().as_ref(), value), tags)
     }
 
-    /// Decrement a StatsD counter
+    /// Decrement a `StatsD` counter
     ///
     /// # Examples
     ///
@@ -581,7 +477,7 @@ impl Client {
         self.send(&CountMetric::Decr(stat.into().as_ref(), 1), tags)
     }
 
-    /// Decrement a StatsD counter by the provided amount
+    /// Decrement a `StatsD` counter by the provided amount
     ///
     /// # Examples
     ///
@@ -601,7 +497,7 @@ impl Client {
         self.send(&CountMetric::Decr(stat.into().as_ref(), value), tags)
     }
 
-    /// Make an arbitrary change to a StatsD counter
+    /// Make an arbitrary change to a `StatsD` counter
     ///
     /// # Examples
     ///
@@ -848,7 +744,7 @@ impl Client {
         stat: S,
         val: ServiceStatus,
         tags: I,
-        options: Option<ServiceCheckOptions>,
+        options: Option<ServiceCheckOptions<'_>>,
     ) -> DogstatsdResult
     where
         I: IntoIterator<Item = T>,
@@ -887,7 +783,7 @@ impl Client {
         )
     }
 
-    /// Send a custom event as a title and a body
+    /// Send a custom event as a title and a body, with additional options
     ///
     /// # Examples
     ///
@@ -902,6 +798,7 @@ impl Client {
     ///     .with_alert_type(EventAlertType::Error);
     ///   client.event_with_options("My Custom Event Title", "My Custom Event Body", &["tag:event"], Some(event_options))
     ///       .unwrap_or_else(|e| println!("Encountered error: {}", e));
+    /// ```
     pub fn event_with_options<'a, I, S, SS, T>(
         &self,
         title: S,
@@ -961,26 +858,42 @@ impl Client {
             }
             SocketType::BatchableUdp(tx_channel) => {
                 tx_channel
-                    .lock()
-                    .expect("Mutex poisoned...")
                     .send(batch_processor::Message::Data(formatted_metric))
-                    .unwrap_or_else(|error| {
-                        println!("Exception occurred when writing to channel: {:?}", error);
-                    });
+                    .map_err(|_| batch_thread_stopped())?;
             }
             #[cfg(unix)]
             SocketType::BatchableUds(tx_channel) => {
                 tx_channel
-                    .lock()
-                    .expect("Mutex poisoned...")
                     .send(batch_processor::Message::Data(formatted_metric))
-                    .unwrap_or_else(|error| {
-                        println!("Exception occurred when writing to channel: {:?}", error);
-                    });
+                    .map_err(|_| batch_thread_stopped())?;
             }
         }
         Ok(())
     }
+}
+
+fn spawn_batch_processor(
+    socket: SocketType,
+    batching_options: BatchingOptions,
+    options: &Options,
+) -> Sender<batch_processor::Message> {
+    let (tx, rx) = mpsc::channel();
+    let processor = batch_processor::BatchProcessor {
+        options: batching_options,
+        socket,
+        to_addr: options.to_addr.clone(),
+        #[cfg(unix)]
+        socket_path: options.socket_path.clone(),
+    };
+    thread::spawn(move || processor.run(&rx));
+    tx
+}
+
+fn batch_thread_stopped() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::BrokenPipe,
+        "the metric batching thread has stopped",
+    )
 }
 
 /// Configuration options for an `Event`.
@@ -1022,6 +935,7 @@ pub struct EventOptions<'a> {
 
 impl<'a> EventOptions<'a> {
     /// Creates a new `EventOptions` instance with all fields set to `None`.
+    #[must_use]
     pub fn new() -> Self {
         EventOptions {
             timestamp: None,
@@ -1032,37 +946,44 @@ impl<'a> EventOptions<'a> {
             alert_type: None,
         }
     }
-    /// Sets the `hostname` for the event.
+
+    /// Sets the `timestamp` for the event.
+    #[must_use]
     pub fn with_timestamp(mut self, timestamp: u64) -> Self {
         self.timestamp = Some(timestamp);
         self
     }
 
     /// Sets the `hostname` for the event.
+    #[must_use]
     pub fn with_hostname(mut self, hostname: &'a str) -> Self {
         self.hostname = Some(hostname);
         self
     }
 
     /// Sets the `aggregation_key` for the event.
+    #[must_use]
     pub fn with_aggregation_key(mut self, aggregation_key: &'a str) -> Self {
         self.aggregation_key = Some(aggregation_key);
         self
     }
 
     /// Sets the `priority` for the event.
+    #[must_use]
     pub fn with_priority(mut self, priority: EventPriority) -> Self {
         self.priority = Some(priority);
         self
     }
 
     /// Sets the `source_type_name` for the event.
+    #[must_use]
     pub fn with_source_type_name(mut self, source_type_name: &'a str) -> Self {
         self.source_type_name = Some(source_type_name);
         self
     }
 
     /// Sets the `alert_type` for the event.
+    #[must_use]
     pub fn with_alert_type(mut self, alert_type: EventAlertType) -> Self {
         self.alert_type = Some(alert_type);
         self
@@ -1070,179 +991,141 @@ impl<'a> EventOptions<'a> {
 }
 
 mod batch_processor {
+    use std::io;
     use std::sync::mpsc::{Receiver, RecvTimeoutError};
     use std::time::{Duration, Instant};
 
-    use retry::{delay::jitter, delay::Exponential, retry};
+    use retry::{delay::Exponential, delay::jitter, retry};
 
     use crate::{BatchingOptions, SocketType};
 
+    #[derive(Debug)]
     pub(crate) enum Message {
         Data(Vec<u8>),
         Shutdown,
     }
 
-    fn send_to_socket_with_retries(
-        batching_options: &BatchingOptions,
-        socket: &SocketType,
-        data: &Vec<u8>,
-        to_addr: &String,
-        _socket_path: &Option<String>,
-    ) {
-        retry(
-            Exponential::from_millis(batching_options.initial_retry_delay)
-                .map(jitter)
-                .take(batching_options.max_retry_attempts),
-            || -> Result<(), std::io::Error> {
-                match socket {
-                    SocketType::Udp(socket) => {
-                        socket.send_to(data.as_slice(), to_addr)?;
-                    }
-                    #[cfg(unix)]
-                    SocketType::Uds(socket) => {
-                        if let Err(error) = socket.send(data.as_slice()) {
-                            // Per https://doc.rust-lang.org/stable/std/os/unix/net/struct.UnixDatagram.html#method.send
-                            // If send fails, it is due to a connection issue, so just attempt
-                            // to reconnect
-                            let socket_path_unwrapped = _socket_path
-                                .as_ref()
-                                .expect("Only invoked if socket path is defined.");
-                            socket.connect(socket_path_unwrapped)?;
+    pub(crate) struct BatchProcessor {
+        pub(crate) options: BatchingOptions,
+        pub(crate) socket: SocketType,
+        pub(crate) to_addr: String,
+        #[cfg(unix)]
+        pub(crate) socket_path: Option<String>,
+    }
 
-                            return Err(error);
+    impl BatchProcessor {
+        /// Collects metrics into batches until the client is dropped.
+        pub(crate) fn run(&self, rx: &Receiver<Message>) {
+            let mut buffer: Vec<u8> = vec![];
+            let mut batch_started_at: Option<Instant> = None;
+
+            loop {
+                let message = match batch_started_at {
+                    Some(started_at) => {
+                        rx.recv_timeout(remaining_batch_time(started_at, self.options.max_time))
+                    }
+                    None => rx.recv().map_err(RecvTimeoutError::from),
+                };
+
+                match message {
+                    Ok(Message::Data(data)) => {
+                        let next_buffer_size = buffer.len() + data.len() + 1;
+
+                        if next_buffer_size > self.options.max_buffer_size {
+                            self.flush(&mut buffer);
+                        }
+
+                        if buffer.is_empty() {
+                            batch_started_at = Some(Instant::now());
+                        }
+
+                        buffer.extend(data);
+                        buffer.push(b'\n');
+
+                        if buffer.len() >= self.options.max_buffer_size {
+                            self.flush(&mut buffer);
+                            batch_started_at = None;
                         }
                     }
-                    SocketType::BatchableUdp(_tx_channel) => {
-                        panic!("Logic Error - socket type should not be batchable.");
-                    }
-                    #[cfg(unix)]
-                    SocketType::BatchableUds(_tx_channel) => {
-                        panic!("Logic Error - socket type should not be batchable.");
-                    }
-                }
-
-                Ok(())
-            },
-        )
-        .unwrap_or_else(|error| {
-            println!(
-                "Failed to send within retry policy... Dropping metrics: {:?}",
-                error
-            )
-        });
-    }
-
-    fn flush_buffer(
-        batching_options: &BatchingOptions,
-        socket: &SocketType,
-        buffer: &mut Vec<u8>,
-        to_addr: &String,
-        socket_path: &Option<String>,
-    ) {
-        if buffer.is_empty() {
-            return;
-        }
-
-        send_to_socket_with_retries(batching_options, socket, buffer, to_addr, socket_path);
-        buffer.clear();
-    }
-
-    pub(crate) fn process_events(
-        batching_options: BatchingOptions,
-        to_addr: String,
-        socket: SocketType,
-        socket_path: Option<String>,
-        rx: Receiver<Message>,
-    ) {
-        let mut buffer: Vec<u8> = vec![];
-        let mut batch_started_at: Option<Instant> = None;
-
-        loop {
-            let message = match batch_started_at {
-                Some(started_at) => match rx
-                    .recv_timeout(remaining_batch_time(started_at, batching_options.max_time))
-                {
-                    Ok(message) => Ok(message),
                     Err(RecvTimeoutError::Timeout) => {
-                        flush_buffer(
-                            &batching_options,
-                            &socket,
-                            &mut buffer,
-                            &to_addr,
-                            &socket_path,
-                        );
-                        batch_started_at = None;
-                        continue;
-                    }
-                    Err(RecvTimeoutError::Disconnected) => Err(RecvTimeoutError::Disconnected),
-                },
-                None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
-            };
-
-            match message {
-                Ok(Message::Data(data)) => {
-                    let next_buffer_size = buffer.len() + data.len() + 1;
-
-                    if !buffer.is_empty() && next_buffer_size > batching_options.max_buffer_size {
-                        flush_buffer(
-                            &batching_options,
-                            &socket,
-                            &mut buffer,
-                            &to_addr,
-                            &socket_path,
-                        );
+                        self.flush(&mut buffer);
                         batch_started_at = None;
                     }
-
-                    if buffer.is_empty() {
-                        batch_started_at = Some(Instant::now());
+                    Ok(Message::Shutdown) | Err(RecvTimeoutError::Disconnected) => {
+                        self.flush(&mut buffer);
+                        break;
                     }
-
-                    buffer.extend(data);
-                    buffer.push(b'\n');
-
-                    if buffer.len() >= batching_options.max_buffer_size {
-                        flush_buffer(
-                            &batching_options,
-                            &socket,
-                            &mut buffer,
-                            &to_addr,
-                            &socket_path,
-                        );
-                        batch_started_at = None;
-                    }
-                }
-                Ok(Message::Shutdown) => {
-                    flush_buffer(
-                        &batching_options,
-                        &socket,
-                        &mut buffer,
-                        &to_addr,
-                        &socket_path,
-                    );
-                    break;
-                }
-                Err(e) => {
-                    println!("Exception occurred when reading from channel: {:?}", e);
-                    break;
                 }
             }
+        }
+
+        fn flush(&self, buffer: &mut Vec<u8>) {
+            if buffer.is_empty() {
+                return;
+            }
+
+            let delays = Exponential::from_millis(self.options.initial_retry_delay)
+                .map(jitter)
+                .take(self.options.max_retry_attempts);
+
+            if let Err(error) = retry(delays, || self.send(buffer)) {
+                log::warn!("Failed to send within retry policy, dropping metrics: {error}");
+            }
+
+            buffer.clear();
+        }
+
+        fn send(&self, data: &[u8]) -> io::Result<()> {
+            match &self.socket {
+                SocketType::Udp(socket) => {
+                    socket.send_to(data, &self.to_addr)?;
+                }
+                #[cfg(unix)]
+                SocketType::Uds(socket) => {
+                    if let Err(error) = socket.send(data) {
+                        // Per https://doc.rust-lang.org/stable/std/os/unix/net/struct.UnixDatagram.html#method.send
+                        // If send fails, it is due to a connection issue, so just attempt
+                        // to reconnect
+                        let socket_path = self
+                            .socket_path
+                            .as_ref()
+                            .expect("Only invoked if socket path is defined.");
+                        socket.connect(socket_path)?;
+
+                        return Err(error);
+                    }
+                }
+                SocketType::BatchableUdp(_) => {
+                    unreachable!("batches are never sent to a batching socket");
+                }
+                #[cfg(unix)]
+                SocketType::BatchableUds(_) => {
+                    unreachable!("batches are never sent to a batching socket");
+                }
+            }
+
+            Ok(())
         }
     }
 
     fn remaining_batch_time(started_at: Instant, max_time: Duration) -> Duration {
-        max_time
-            .checked_sub(started_at.elapsed())
-            .unwrap_or(Duration::ZERO)
+        max_time.saturating_sub(started_at.elapsed())
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use metrics::GaugeMetric;
+    use crate::metrics::GaugeMetric;
     use serial_test::serial;
 
     use super::*;
+
+    #[test]
+    fn test_client_auto_traits() {
+        fn assert_traits<T: Send + Sync + std::panic::UnwindSafe + std::panic::RefUnwindSafe>() {}
+
+        assert_traits::<Client>();
+    }
 
     #[test]
     fn test_options_default() {
@@ -1254,7 +1137,7 @@ mod tests {
             ..Default::default()
         };
 
-        assert_eq!(expected_options, options)
+        assert_eq!(expected_options, options);
     }
 
     #[test]
@@ -1271,7 +1154,7 @@ mod tests {
     }
 
     #[test]
-    fn teset_options_builder_all() {
+    fn test_options_builder_all() {
         let options = OptionsBuilder::new()
             .from_addr("127.0.0.2:0".into())
             .to_addr("127.0.0.2:8125".into())
@@ -1302,7 +1185,7 @@ mod tests {
             default_tags: String::new().into_bytes(),
         };
 
-        assert_eq!(expected_client, client)
+        assert_eq!(expected_client, client);
     }
 
     #[test]
@@ -1325,7 +1208,7 @@ mod tests {
             default_tags: String::from("tag1:tag1val").into_bytes(),
         };
 
-        assert_eq!(expected_client, client)
+        assert_eq!(expected_client, client);
     }
 
     #[test]
@@ -1342,8 +1225,6 @@ mod tests {
 
         let client = with_default_system_tags(|| Client::new(options).unwrap());
 
-        dbg!(String::from_utf8_lossy(client.default_tags.as_ref()));
-
         let expected_client = Client {
             socket: SocketType::Udp(UdpSocket::bind(DEFAULT_FROM_ADDR).unwrap()),
             from_addr: DEFAULT_FROM_ADDR.into(),
@@ -1353,12 +1234,12 @@ mod tests {
                 .into_bytes(),
         };
 
-        assert_eq!(expected_client, client)
+        assert_eq!(expected_client, client);
     }
 
     #[test]
     fn test_send() {
-        let options = Options::new("127.0.0.1:9001", "127.0.0.1:9002", "", vec![], None, None);
+        let options = Options::new("127.0.0.1:0", "127.0.0.1:9002", "", vec![], None, None);
         let client = Client::new(options).unwrap();
         // Shouldn't panic or error
         client
@@ -1366,6 +1247,7 @@ mod tests {
             .unwrap();
     }
 
+    #[allow(unsafe_code)] // Tests touching the environment are marked `#[serial]`
     fn with_default_system_tags<T, F: FnOnce() -> T>(f: F) -> T {
         unsafe {
             std::env::set_var("DD_ENV", "production");
@@ -1441,7 +1323,7 @@ mod bench {
         let tags = vec!["name1:value1"];
         let mut i = 0;
         b.iter(|| {
-            client.gauge("bench.guage", &i.to_string(), &tags).unwrap();
+            client.gauge("bench.gauge", &i.to_string(), &tags).unwrap();
             i += 1;
         })
     }
@@ -1515,11 +1397,12 @@ mod bench {
         let tags = vec!["name1:value1"];
         b.iter(|| {
             client
-                .event("Test Event Title", "Test Event Message", &tags, None)
+                .event("Test Event Title", "Test Event Message", &tags)
                 .unwrap();
         })
     }
 
+    #[bench]
     fn bench_event_options(b: &mut Bencher) {
         let options = Options::default();
         let client = Client::new(options).unwrap();
@@ -1532,7 +1415,7 @@ mod bench {
 
         b.iter(|| {
             client
-                .event(
+                .event_with_options(
                     "Test Event Title",
                     "Test Event Message",
                     &tags,

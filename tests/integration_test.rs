@@ -1,3 +1,5 @@
+//! End-to-end tests that send metrics to a local UDP server.
+
 mod support;
 
 use std::time::Duration;
@@ -161,8 +163,10 @@ async fn batching_flushes_before_the_next_metric_exceeds_the_limit() {
         shared.messages(),
         ["first:1|g|#tag:value\n", "second:2|g|#tag:value\n"]
     );
-    assert!(shared
-        .messages()
-        .iter()
-        .all(|packet| packet.len() <= max_buffer_size));
+    assert!(
+        shared
+            .messages()
+            .iter()
+            .all(|packet| packet.len() <= max_buffer_size)
+    );
 }
