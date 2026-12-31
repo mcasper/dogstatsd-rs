@@ -10,7 +10,6 @@ repository = "https://github.com/mcasper/dogstatsd-rs"
 keywords = ["datadog", "dogstatsd", "client"]
 
 [dependencies]
-chrono = { version = "0.4", default-features = false, features = ["clock"] }
 retry = "2.0.0"
 
 [dev-dependencies]

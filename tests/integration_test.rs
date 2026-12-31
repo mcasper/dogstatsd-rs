@@ -3,9 +3,52 @@ mod support;
 use std::time::Duration;
 
 use dogstatsd::{BatchingOptions, Client, OptionsBuilder};
+use tokio::net::UdpSocket;
 use tokio::{sync::mpsc::Receiver, time::timeout};
 
 use crate::support::TestServer;
+
+#[tokio::test]
+async fn timing_methods_send_milliseconds_and_return_block_outputs() {
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let opts = OptionsBuilder::new()
+        .to_addr(socket.local_addr().unwrap().to_string())
+        .build();
+    let client = Client::new(opts).unwrap();
+    let mut buffer = [0; 128];
+
+    assert_eq!(client.time("sync", ["tag:value"], || 42).unwrap(), 42);
+    let (size, _) = timeout(Duration::from_secs(1), socket.recv_from(&mut buffer))
+        .await
+        .unwrap()
+        .unwrap();
+    let packet = std::str::from_utf8(&buffer[..size]).unwrap();
+    let millis = packet
+        .strip_prefix("sync:")
+        .unwrap()
+        .strip_suffix("|ms|#tag:value")
+        .unwrap();
+    assert!(millis.parse::<u128>().is_ok());
+
+    assert_eq!(
+        client
+            .async_time("async", ["tag:value"], || async { 43 })
+            .await
+            .unwrap(),
+        43
+    );
+    let (size, _) = timeout(Duration::from_secs(1), socket.recv_from(&mut buffer))
+        .await
+        .unwrap()
+        .unwrap();
+    let packet = std::str::from_utf8(&buffer[..size]).unwrap();
+    let millis = packet
+        .strip_prefix("async:")
+        .unwrap()
+        .strip_suffix("|ms|#tag:value")
+        .unwrap();
+    assert!(millis.parse::<u128>().is_ok());
+}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn simple_metric_test() {
