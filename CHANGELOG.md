@@ -8,6 +8,12 @@ Versioning](http://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.12.5] - 2026-12-31
+
+### Changed
+
+- Replace unmaintained Chrono dependency with SystemTime - https://github.com/mcasper/dogstatsd-rs/pull/79
+
 ## [0.12.4] - 2026-06-28
 
 ### Fixed
